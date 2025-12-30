@@ -1,0 +1,205 @@
+#include <LovyanGFX.hpp>
+#include <IRremoteESP8266.h>
+#include <IRrecv.h>
+#include <IRsend.h>
+#include <IRutils.h>
+#include <WiFi.h>
+#include <vector>
+
+// --- 極限設定 (掟) ---
+const uint16_t kSendPin = 25; 
+const uint16_t kRecvPin = 32;
+const uint16_t kCaptureBufferSize = 2048; 
+const int SCAN_TIME_WIFI = 10000;          
+
+IRrecv irrecv(kRecvPin, kCaptureBufferSize, 100, true);
+IRsend irsend(kSendPin);
+decode_results results;
+
+struct IRData { String name; uint64_t code; uint16_t bits; decode_type_t type; };
+struct SignalData { String ssid; String mac; int rssi; };
+std::vector<IRData> irList;
+std::vector<SignalData> sigList;
+
+const uint64_t KICK_CODES[] = {0, 0x20DF10EF, 0xA10D58A7, 0x10EFA857, 0x00FFB04F, 0x4CB340BF}; 
+const char* KICK_NAMES[] = {"[ ALL KICK ]", "LG_OFF", "SONY_OFF", "PANAS_OFF", "SAMP_OFF", "GENERIC_OFF"};
+const int KICK_COUNT = 6;
+
+int currentTab = 0; 
+int scrollY = 0; 
+int lastTouchY = -1;
+String broMessage = "V27 DEEP-SCAN ONLINE";
+
+class LGFX : public lgfx::LGFX_Device {
+  lgfx::Panel_ST7796 _p; lgfx::Bus_SPI _b; lgfx::Light_PWM _l; lgfx::Touch_XPT2046 _t;
+public:
+  LGFX() {
+    { auto c = _b.config(); c.spi_host = HSPI_HOST; c.pin_sclk = 14; c.pin_mosi = 13; c.pin_miso = 12; c.pin_dc = 2; _b.config(c); _p.setBus(&_b); }
+    { auto c = _p.config(); c.pin_cs = 15; c.pin_rst = 4; c.panel_width = 320; c.panel_height = 480; _p.config(c); }
+    { auto c = _l.config(); c.pin_bl = 27; _l.config(c); _p.setLight(&_l); } 
+    { auto c = _t.config(); c.pin_cs = 33; c.spi_host = HSPI_HOST; c.bus_shared = true; c.x_min = 0; c.x_max = 319; c.y_min = 0; c.y_max = 479; _t.config(c); _p.setTouch(&_t); }
+    setPanel(&_p);
+  }
+};
+LGFX lcd;
+LGFX_Sprite canvas(&lcd);
+
+void drawBlobman(int x, int y) {
+  lcd.fillRect(x-40, y-80, 80, 15, TFT_WHITE);
+  lcd.fillRect(x-40, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x+25, y-65, 15, 65, TFT_WHITE);
+  lcd.fillRect(x-40, y, 80, 15, TFT_WHITE);
+  lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+  lcd.setTextSize(2);
+  lcd.drawString("^ ^", x-15, y-45);
+  lcd.drawString(" ◡ ", x-15, y-20);
+}
+
+void updateCanvas() {
+  int count = (currentTab == 1) ? irList.size() : (currentTab == 2 ? sigList.size() : KICK_COUNT);
+  int canvasHeight = (count > 0) ? (count * 65 + 20) : 370;
+  canvas.deleteSprite();
+  if (!canvas.createSprite(320, canvasHeight)) canvas.createSprite(320, 370);
+  canvas.fillScreen(TFT_BLACK);
+  for (int i = 0; i < count; i++) {
+    int itemY = i * 65;
+    uint16_t color = (currentTab == 3) ? (i == 0 ? TFT_YELLOW : TFT_RED) : (currentTab == 2 ? TFT_CYAN : TFT_WHITE);
+    canvas.drawRect(10, itemY, 180, 50, color);
+    canvas.setCursor(20, itemY + 15);
+    canvas.setTextSize(1);
+    if (currentTab == 1) canvas.print(irList[i].name);
+    else if (currentTab == 2) canvas.print(sigList[i].ssid.substring(0,12));
+    else if (currentTab == 3) canvas.print(KICK_NAMES[i]);
+    canvas.drawRect(200, itemY, 105, 50, color);
+    canvas.drawCenterString(currentTab == 3 && i == 0 ? "STORM" : "SEND", 252, itemY + 15);
+  }
+}
+
+void drawUI() {
+  lcd.startWrite();
+  lcd.fillScreen(TFT_BLACK); 
+  lcd.drawFastHLine(0, 40, 320, TFT_WHITE);
+  if (currentTab == 0) {
+    lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+    lcd.drawCenterString("[ V27 ULTIMATE HUB ]", 160, 10);
+    drawBlobman(160, 250);
+    lcd.drawRect(210, 60, 100, 70, TFT_WHITE); lcd.drawCenterString("IR_SCAN", 260, 85);
+    lcd.drawRect(210, 140, 100, 70, TFT_WHITE); lcd.drawCenterString("IR_LIST", 260, 165);
+    lcd.drawRect(210, 220, 100, 70, TFT_CYAN); lcd.drawCenterString("WIFI", 260, 245);
+    lcd.drawRect(210, 300, 100, 70, TFT_RED); lcd.drawCenterString("KICK", 260, 325);
+  } else {
+    String titles[] = {"", "[ IR LIST ]", "[ WIFI LIST ]", "[ KICK STORM ]"};
+    canvas.pushSprite(0, 40 + scrollY);
+    lcd.fillRect(0, 0, 320, 40, TFT_BLACK);
+    lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+    lcd.drawCenterString(titles[currentTab], 160, 10);
+    lcd.drawFastHLine(0, 40, 320, TFT_WHITE);
+    lcd.fillRect(0, 410, 320, 70, TFT_BLACK);
+    lcd.drawFastHLine(0, 410, 320, TFT_WHITE);
+    lcd.drawRect(210, 420, 100, 50, TFT_WHITE); lcd.drawCenterString("BACK", 260, 435);
+  }
+  lcd.setTextColor(TFT_GREEN, TFT_BLACK);
+  lcd.drawString("bro: " + broMessage, 10, 455);
+  lcd.endWrite();
+}
+
+// --- WiFi 取得失敗を解決するディープスキャン ---
+void runWifiScan() {
+  broMessage = "WIFI RESETTING..."; drawUI();
+  WiFi.disconnect(true); // 一度切断してクリーンにする
+  WiFi.mode(WIFI_STA);   // ステーションモードを再定義
+  delay(500);
+  
+  broMessage = "DEEP SCANNING..."; drawUI();
+  sigList.clear();
+  
+  // scanNetworks(async, show_hidden, passive)
+  // 偽装や隠しSSIDも拾うために show_hidden を true に
+  int n = WiFi.scanNetworks(false, true, false); 
+  
+  if (n == 0) {
+    broMessage = "NO WIFI FOUND!"; 
+  } else {
+    for (int i = 0; i < n && sigList.size() < 27; i++) {
+      sigList.push_back({WiFi.SSID(i), WiFi.BSSIDstr(i), WiFi.RSSI(i)});
+    }
+    broMessage = "SCAN DONE: " + String(n);
+  }
+  
+  currentTab = 2; scrollY = 0;
+  updateCanvas(); 
+  drawUI();
+}
+
+void setup() {
+  irrecv.setUnknownThreshold(6); irrecv.enableIRIn(); irsend.begin();
+  lcd.init(); lcd.setRotation(0); lcd.setBrightness(255);
+  uint16_t calibrateData[8] = { 250, 3600, 250, 250, 3600, 3600, 3600, 250 };
+  lcd.setTouchCalibrate(calibrateData);
+  
+  // 初回起動時にWi-Fiを準備しておく
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  
+  updateCanvas(); drawUI();
+}
+
+void loop() {
+  uint16_t tx, ty;
+  if (lcd.getTouch(&tx, &ty)) {
+    if (currentTab == 0) {
+      if (tx > 210) {
+        if (ty > 60 && ty < 130) {
+          broMessage = "MAX SENSING..."; drawUI();
+          unsigned long start = millis();
+          while(millis() - start < 5000) {
+            if (irrecv.decode(&results)) {
+              if (results.value > 0 || results.rawlen > 4) {
+                irList.push_back({"SIG " + String(irList.size()+1), results.value, (uint16_t)results.bits, results.decode_type});
+                broMessage = "GOT SIG!"; updateCanvas(); drawUI(); delay(300);
+              }
+              irrecv.resume();
+            }
+          }
+          drawUI();
+        }
+        else if (ty > 140 && ty < 210) { currentTab = 1; scrollY = 0; updateCanvas(); drawUI(); }
+        else if (ty > 220 && ty < 290) { runWifiScan(); }
+        else if (ty > 300 && ty < 370) { currentTab = 3; scrollY = 0; updateCanvas(); drawUI(); }
+      }
+    } else {
+      if (tx > 210 && ty > 420) { currentTab = 0; scrollY = 0; drawUI(); delay(200); return; }
+      if (tx <= 195 && ty > 40 && ty < 410) {
+        if (lastTouchY != -1) {
+          int move = ty - lastTouchY;
+          if (abs(move) > 1) {
+            scrollY += move;
+            int limit = -(canvas.height() - 370);
+            if (scrollY > 0) scrollY = 0;
+            if (scrollY < limit) scrollY = limit;
+            lcd.startWrite();
+            canvas.pushSprite(0, 40 + scrollY);
+            lcd.fillRect(0, 0, 320, 40, TFT_BLACK); lcd.drawFastHLine(0, 40, 320, TFT_WHITE);
+            lcd.fillRect(0, 410, 320, 70, TFT_BLACK); lcd.drawFastHLine(0, 410, 320, TFT_WHITE);
+            lcd.endWrite();
+          }
+        }
+        lastTouchY = ty;
+      }
+      if (tx > 195 && ty > 40 && ty < 410) {
+        int i = (ty - 40 - scrollY) / 65;
+        if (currentTab == 3 && i == 0) {
+          broMessage = "STORMING..."; drawUI();
+          for(int j=1; j<KICK_COUNT; j++) { irsend.sendNEC(KICK_CODES[j], 32); delay(60); }
+          irrecv.enableIRIn(); broMessage = "STORM DONE!"; drawUI();
+        } else if (currentTab == 3 && i > 0 && i < KICK_COUNT) {
+          irsend.sendNEC(KICK_CODES[i], 32); irrecv.enableIRIn(); broMessage = "KICKED!"; drawUI();
+        } else if (currentTab == 1 && i >= 0 && i < (int)irList.size()) {
+          irsend.send(irList[i].type, irList[i].code, irList[i].bits); irrecv.enableIRIn(); broMessage = "SENT!"; drawUI();
+        }
+        delay(250);
+      }
+    }
+  } else { lastTouchY = -1; }
+  delay(5);
+}
